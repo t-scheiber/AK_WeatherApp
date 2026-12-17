@@ -23,7 +23,7 @@ The page loads its data once. It does not refresh on a timer.
 ## Stack
 
 - HTML, CSS and JavaScript in `index.html`, `style.css` and `script.js`. There is no framework and no bundler.
-- jQuery 4.0.0 for the AJAX calls (`$.getJSON`, `$.when`).
+- jQuery 4.1.0 for the AJAX calls (`$.getJSON`, `$.when`).
 - Bootstrap 5.3.9 stylesheet.
 - Node.js 22.23.2 or newer and npm. Node runs the build, validation and test scripts. The app itself runs in the browser.
 
