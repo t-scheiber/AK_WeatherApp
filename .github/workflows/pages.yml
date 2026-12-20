@@ -16,7 +16,7 @@ concurrency:
 env:
   PAGES_REPOSITORY: ${{ github.event.repository.name }}
   EXPECTED_SHA: ${{ github.sha }}
-  NODE_IMAGE: node@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
+  NODE_IMAGE: pages-runtime:local
   TRIVY: aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
 
 jobs:
@@ -54,7 +54,9 @@ jobs:
               ;;
             trivy)
               docker run "${args[@]}" "$TRIVY" fs --scanners misconfig,vuln --severity HIGH,CRITICAL --ignorefile /dev/null --exit-code 1 /src
-              docker run --rm "$TRIVY" image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "$NODE_IMAGE"
+              docker build -t "$NODE_IMAGE" - < .github/pages/Dockerfile
+              docker save -o "$RUNNER_TEMP/runtime.tar" "$NODE_IMAGE"
+              docker run --rm -v "$RUNNER_TEMP/runtime.tar:/runtime.tar:ro" "$TRIVY" image --input /runtime.tar --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1
               ;;
             semgrep)
               docker run "${args[@]}" --entrypoint semgrep \
@@ -75,15 +77,16 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          docker build -t "$NODE_IMAGE" - < .github/pages/Dockerfile
           mkdir "$RUNNER_TEMP/site"
           git archive HEAD | tar -x -C "$RUNNER_TEMP/site"
           cd "$RUNNER_TEMP/site"
           args=(--rm --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges -e HOME=/tmp -e CI=true -w /site)
           mkdir "$RUNNER_TEMP/deps"
-          cp package.json package-lock.json "$RUNNER_TEMP/deps"
-          docker run "${args[@]}" -v "$RUNNER_TEMP/deps:/site" "$NODE_IMAGE" npm ci --ignore-scripts --no-fund --strict-peer-deps
+          cp package.json package-lock.json .github/pages/verify-lock.cjs "$RUNNER_TEMP/deps"
+          docker run "${args[@]}" -v "$RUNNER_TEMP/deps:/site" "$NODE_IMAGE" sh -ec 'bun install --ignore-scripts --frozen-lockfile && bun verify-lock.cjs'
           mv "$RUNNER_TEMP/deps/node_modules" .
-          docker run "${args[@]}" --network none -v "$PWD:/site" "$NODE_IMAGE" sh -ec 'npm run validate && npm test && npm run build'
+          docker run "${args[@]}" --network none -v "$PWD:/site" "$NODE_IMAGE" sh -ec 'node scripts/validate.mjs && node --test tests/*.test.mjs && node scripts/build.mjs'
           tar -cf "$RUNNER_TEMP/site.tar" -C dist .
           cd "$GITHUB_WORKSPACE"
           python3 .github/pages/artifact.py package "$RUNNER_TEMP/site.tar" pages
