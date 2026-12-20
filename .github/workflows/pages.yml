@@ -1,20 +1,129 @@
 name: Publish validated static Pages
 on:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
   workflow_dispatch:
+
 permissions:
   contents: read
+
 concurrency:
-  group: static-pages
+  group: static-pages-${{ github.ref }}
   cancel-in-progress: false
+
+env:
+  PAGES_REPOSITORY: ${{ github.event.repository.name }}
+  EXPECTED_SHA: ${{ github.sha }}
+  NODE_IMAGE: pages-runtime:local
+  TRIVY: aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+
 jobs:
-  pages:
-    if: github.repository == 't-scheiber/AK_WeatherApp' && github.ref == 'refs/heads/main' && vars.STATIC_PAGES_ENABLED == 'true'
+  security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        scanner: [osv, gitleaks, trivy, semgrep]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Scan the checked-out revision
+        env:
+          SCANNER: ${{ matrix.scanner }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          args=(--rm --cap-drop ALL --security-opt no-new-privileges -v "$PWD:/src:ro" -w /src)
+          case "$SCANNER" in
+            osv)
+              curl -fsSL --retry 3 https://github.com/google/osv-scanner/releases/download/v2.8.0/osv-scanner_linux_amd64 -o "$RUNNER_TEMP/osv"
+              echo "8ef2f8645e489d8801cfa658c6e7baca2a51e8972170a09e80bedd4ccb768494  $RUNNER_TEMP/osv" | sha256sum -c -
+              chmod +x "$RUNNER_TEMP/osv"
+              "$RUNNER_TEMP/osv" scan source --lockfile=package-lock.json
+              ;;
+            gitleaks)
+              test "$(git rev-parse --is-shallow-repository)" = false
+              docker run "${args[@]}" --network none -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/src \
+                zricethezav/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+                git --log-opts=--all --config=.github/pages/gitleaks.toml --ignore-gitleaks-allow --gitleaks-ignore-path=/dev/null --redact=100 /src
+              ;;
+            trivy)
+              docker run "${args[@]}" "$TRIVY" fs --scanners misconfig,vuln --severity HIGH,CRITICAL --ignorefile /dev/null --exit-code 1 /src
+              docker build -t "$NODE_IMAGE" - < .github/pages/Dockerfile
+              docker save -o "$RUNNER_TEMP/runtime.tar" "$NODE_IMAGE"
+              docker run --rm -v "$RUNNER_TEMP/runtime.tar:/runtime.tar:ro" "$TRIVY" image --input /runtime.tar --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1
+              ;;
+            semgrep)
+              docker run "${args[@]}" --entrypoint semgrep \
+                semgrep/semgrep@sha256:2408c330d17e5454690bb878ecbe48161ca20dca131c763128f0dc4b01e27d40 \
+                scan --config p/security-audit --config p/owasp-top-ten --metrics off --disable-version-check --disable-nosem --no-git-ignore --exclude .git --error /src
+              ;;
+            *) exit 1 ;;
+          esac
+
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install locked packages and run the build offline
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          docker build -t "$NODE_IMAGE" - < .github/pages/Dockerfile
+          mkdir "$RUNNER_TEMP/site"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/site"
+          cd "$RUNNER_TEMP/site"
+          args=(--rm --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges -e HOME=/tmp -e CI=true -w /site)
+          mkdir "$RUNNER_TEMP/deps"
+          cp package.json package-lock.json .github/pages/verify-lock.cjs "$RUNNER_TEMP/deps"
+          docker run "${args[@]}" -v "$RUNNER_TEMP/deps:/site" "$NODE_IMAGE" sh -ec 'bun install --ignore-scripts --frozen-lockfile && bun verify-lock.cjs'
+          mv "$RUNNER_TEMP/deps/node_modules" .
+          docker run "${args[@]}" --network none -v "$PWD:/site" "$NODE_IMAGE" sh -ec 'node scripts/validate.mjs && node --test tests/*.test.mjs && node scripts/build.mjs'
+          tar -cf "$RUNNER_TEMP/site.tar" -C dist .
+          cd "$GITHUB_WORKSPACE"
+          python3 .github/pages/artifact.py package "$RUNNER_TEMP/site.tar" pages
+      - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b
+        if: github.event_name != 'pull_request'
+        with:
+          path: pages
+
+  deploy:
+    needs: [build, security]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 't-scheiber/AK_WeatherApp' && vars.STATIC_PAGES_ENABLED == 'true' && (github.event_name == 'push' || (github.actor == 't-scheiber' && github.triggering_actor == 't-scheiber'))
     permissions:
       contents: read
       pages: write
       id-token: write
-    uses: t-scheiber/maintenance-workflows/.github/workflows/static-pages.yml@a119e116c29a9269a6399f3569711fc36dd9261e
-    with:
-      tools_ref: 'a119e116c29a9269a6399f3569711fc36dd9261e'
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Reject stale deployments
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch)" = main
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+      - id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e
+
+  smoke:
+    needs: deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify the deployed revision, empty credentials and every file digest
+        run: python3 .github/pages/artifact.py smoke

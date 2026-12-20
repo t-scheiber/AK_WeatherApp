@@ -1,0 +1,16 @@
+[extend]
+useDefault = true
+
+[[rules]]
+id = "openweathermap-appid"
+description = "Literal OpenWeather appid query token beside its API endpoint"
+regex = '''(?i)https?://api\.openweathermap\.org[/?][\s\S]*?[?&]appid=([a-f0-9]{32})(?:[&"'\\\s]|$)'''
+secretGroup = 1
+keywords = ["openweathermap.org"]
+
+[[rules]]
+id = "openweathermap-appid-before-endpoint"
+description = "Literal OpenWeather appid query token beside its API endpoint"
+regex = '''(?i)[?&]appid=([a-f0-9]{32})(?:[&"'\\\s]|$)[\s\S]*?https?://api\.openweathermap\.org[/?]'''
+secretGroup = 1
+keywords = ["openweathermap.org"]
